@@ -1,4 +1,4 @@
-;;; org-typora-math.el --- Live Org math previews while editing -*- lexical-binding: t; -*-
+;;; org-typora-math.el --- Live math previews in Org and Markdown -*- lexical-binding: t; -*-
 
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1") (org "9.6"))
@@ -9,8 +9,9 @@
 ;; Show editable formula source together with an asynchronous SVG preview.
 ;; Inline formulas use a child frame; display formulas use an overlay panel.
 ;; Outside the active formula, an image replaces the source visually.
-;; Enable `org-typora-math-mode' in an Org buffer.  LaTeX and dvisvgm are
-;; required.
+;; Use `org-typora-math-mode' in Org buffers and
+;; `org-typora-math-md-mode' in Markdown buffers.
+;; LaTeX and dvisvgm are required.
 
 ;;; Code:
 
@@ -21,7 +22,7 @@
 (require 'color)
 
 (defgroup org-typora-math nil
-  "Live, asynchronous math previews in Org."
+  "Live, asynchronous math previews in Org and Markdown."
   :group 'org-latex)
 
 (defcustom org-typora-math-idle-delay 0.6
@@ -99,6 +100,7 @@ When nil, images are cached in memory only."
   image width image-svg image-scale)
 
 (defvar org-typora-math-mode nil)
+(defvar org-typora-math-md-mode nil)
 (defvar-local org-typora-math--items nil)
 (defvar-local org-typora-math--active nil)
 (defvar-local org-typora-math--last-point nil
@@ -118,6 +120,10 @@ When nil, images are cached in memory only."
   "Cons of the inputs and the text of the latest snippet preamble.")
 (defvar-local org-typora-math--pending nil
   "Non-nil when a refresh was skipped because the buffer was not on screen.")
+
+(defun org-typora-math--enabled-p ()
+  "Return non-nil when either preview mode is active in this buffer."
+  (or org-typora-math-mode org-typora-math-md-mode))
 
 (defun org-typora-math--visible-p ()
   "Return non-nil when a window on any frame shows the current buffer."
@@ -187,11 +193,12 @@ The center follows `org-typora-math-display-center'."
                   (_ 'center))))
     `(space :align-to (- ,center (,(round (/ width 2)))))))
 
-(defun org-typora-math--panel (item image)
+(defun org-typora-math--panel (item image &optional end)
   "Return a centered overlay line displaying IMAGE of ITEM.
-The line ends with a newline only when text follows ITEM on its line."
+Add a trailing newline only when text follows the panel at END,
+which defaults to the end of the formula."
   (let ((width (org-typora-math--width item image))
-        (end (overlay-end (org-typora-math--item-overlay item))))
+        (end (or end (overlay-end (org-typora-math--item-overlay item)))))
     (concat "\n"
             (propertize " " 'display (org-typora-math--align width))
             (propertize " " 'display image)
@@ -271,6 +278,35 @@ Return non-nil when a popup was shown."
             t)
         (error (org-typora-math--hide-popup) nil)))))
 
+(defun org-typora-math--block-panel (item image)
+  "Place the active block preview below the source, including a MyST label."
+  (let* ((ov (org-typora-math--item-overlay item))
+         (end (overlay-end ov)))
+    ;; Keep the label next to the closing $$ without covering it with
+    ;; the formula's display overlay or passing it to LaTeX.
+    (when (and (derived-mode-p 'markdown-mode)
+               (string-suffix-p "$$" (org-typora-math--item-source item)))
+      (save-excursion
+        (goto-char end)
+        (when (looking-at-p (rx (* blank) "(" (+ (not (any "()\n"))) ")"
+                                (* blank) line-end))
+          (let ((label (make-overlay end (line-end-position) nil nil t)))
+            (overlay-put ov 'org-typora-math-label label)
+            (setq ov label)))))
+    (overlay-put ov 'after-string (org-typora-math--panel item image (overlay-end ov)))))
+
+(defun org-typora-math--clear-label (ov)
+  "Remove the additional preview anchor following OV, if any."
+  (when-let* ((label (overlay-get ov 'org-typora-math-label)))
+    (delete-overlay label)
+    (overlay-put ov 'org-typora-math-label nil)))
+
+(defun org-typora-math--delete-item (item)
+  "Remove all overlays belonging to ITEM."
+  (let ((ov (org-typora-math--item-overlay item)))
+    (org-typora-math--clear-label ov)
+    (delete-overlay ov)))
+
 (defun org-typora-math--paint-item (item)
   "Set the overlay properties of ITEM.
 The popup of the active inline formula is handled by
@@ -280,6 +316,7 @@ The popup of the active inline formula is handled by
       (let* ((active (eq item org-typora-math--active))
              (block (org-typora-math--item-block item))
              (image (org-typora-math--image-of item)))
+        (org-typora-math--clear-label ov)
         (overlay-put ov 'display nil)
         (overlay-put ov 'before-string nil)
         (overlay-put ov 'after-string nil)
@@ -290,7 +327,7 @@ The popup of the active inline formula is handled by
         (when image
           (cond
            ((and active block)
-            (overlay-put ov 'after-string (org-typora-math--panel item image)))
+            (org-typora-math--block-panel item image))
            (active)
            (block
             ;; Emacs does not recursively interpret image display properties
@@ -368,7 +405,7 @@ Return the column of the previous point, or nil when point did not move."
 
 (defun org-typora-math--post-command ()
   "Reveal the formula entered by the cursor and conceal the previous one."
-  (when org-typora-math-mode
+  (when (org-typora-math--enabled-p)
     (let ((column (org-typora-math--enter-block))
           (active (org-typora-math--at-point))
           (previous org-typora-math--active))
@@ -388,7 +425,7 @@ Return the column of the previous point, or nil when point did not move."
 (defun org-typora-math--window-change (&rest _)
   "Reposition the popup after scrolling or changing windows.
 Also start a refresh that was postponed while the buffer was hidden."
-  (when org-typora-math-mode
+  (when (org-typora-math--enabled-p)
     (when (and org-typora-math--pending (org-typora-math--visible-p))
       (setq org-typora-math--pending nil)
       (org-typora-math--schedule))
@@ -406,7 +443,7 @@ Also start a refresh that was postponed while the buffer was hidden."
            (when (buffer-live-p buffer)
              (with-current-buffer buffer
                (setq org-typora-math--timer nil)
-               (when org-typora-math-mode
+               (when (org-typora-math--enabled-p)
                  (if (org-typora-math--visible-p)
                      (org-typora-math--refresh)
                    (setq org-typora-math--pending t))))))
@@ -414,7 +451,7 @@ Also start a refresh that was postponed while the buffer was hidden."
 
 (defun org-typora-math--after-change (begin end _old-length)
   "Invalidate compilation after a change between BEGIN and END."
-  (when org-typora-math-mode
+  (when (org-typora-math--enabled-p)
     (org-typora-math--cancel-job)
     (dolist (item org-typora-math--items)
       (let ((ov (org-typora-math--item-overlay item)))
@@ -433,7 +470,7 @@ This is the regexp used by `org-format-latex'.")
   '(src-block example-block export-block comment-block fixed-width comment)
   "Element types that cannot contain LaTeX fragments.")
 
-(defun org-typora-math--scan ()
+(defun org-typora-math--scan-org ()
   "Return the math elements in the buffer as (BEGIN SOURCE BLOCK) lists.
 Search like `org-format-latex' does, so that Org's element cache parses
 only the matched places."
@@ -470,8 +507,87 @@ only the matched places."
               (goto-char (max (point) (org-element-property :end context)))))))))
     (nreverse found)))
 
+(declare-function markdown-code-block-at-point-p "ext:markdown-mode" (&optional pos))
+(declare-function markdown-inline-code-at-point-p "ext:markdown-mode" (&optional pos))
+(declare-function markdown-in-comment-p "ext:markdown-mode" (&optional pos))
+
+(declare-function treesit-update-ranges "treesit")
+(declare-function treesit-node-on "treesit")
+(declare-function treesit-parent-until "treesit")
+
+(defun org-typora-math--markdown-literal-p (pos)
+  "Return non-nil if Markdown treats POS as literal text."
+  (if (derived-mode-p 'markdown-ts-mode)
+      ;; Check the host tree even when a fenced block has its own parser.
+      (or (treesit-parent-until
+           (treesit-node-on pos (1+ pos) 'markdown)
+           (rx string-start (or "fenced_code_block" "indented_code_block"
+                                "html_block" "minus_metadata" "plus_metadata")
+               string-end) t)
+          (treesit-parent-until
+           (treesit-node-on pos (1+ pos))
+           (rx string-start (or "code_span" "html_tag") string-end) t))
+    (or (markdown-code-block-at-point-p pos)
+        (markdown-in-comment-p pos)
+        (markdown-inline-code-at-point-p pos))))
+
+(defconst org-typora-math--markdown-regexp
+  (rx (or (group (or "$$" "$" "\\(" "\\)" "\\[" "\\]"))
+          (group (or (seq "\n" (* blank) "\n")
+                     (seq line-start (* blank) (or "```" "~~~"))))
+          "\\\\" "\\$"))
+  "Match math delimiters, paragraph or fence boundaries, and escapes.
+Consume escaped backslashes and dollars in pairs so they cannot open
+or close a formula, including LaTeX line breaks in aligned equations.")
+
+(defun org-typora-math--scan-markdown ()
+  "Return Markdown formulas as (BEGIN SOURCE BLOCK) lists.
+Stop at the closing delimiter, leaving MyST labels in the buffer."
+  (let (found begin close)
+    (save-excursion
+      (save-restriction
+        (widen)
+        ;; Identify code and comments even outside the fontified region.
+        (if (derived-mode-p 'markdown-ts-mode)
+            (treesit-update-ranges)
+          (syntax-propertize (point-max)))
+        (goto-char (point-min))
+        (while (re-search-forward org-typora-math--markdown-regexp nil t)
+          (let ((pos (match-beginning 0))
+                (token (match-string-no-properties 1)))
+            (cond
+             ((match-beginning 2) (setq close nil))
+             ((null token))             ; Escaped dollar or backslash.
+             ((org-typora-math--markdown-literal-p pos)
+              (setq close nil))
+             ((and (equal token close)
+                   ;; Avoid treating prices like "$5 and $10" as math.
+                   (or (not (equal token "$"))
+                       (and (not (memq (char-before pos) '(?\s ?\t ?\n)))
+                            (not (looking-at-p "[0-9]")))))
+              (let ((block (or (equal token "$$") (equal token "\\]"))))
+                (push (list begin (buffer-substring-no-properties begin (point)) block)
+                      found))
+              (setq close nil))
+             ;; A display formula can contain nested inline math in \\text.
+             ((member close '("$$" "\\]")))
+             (t
+              (setq begin pos
+                    close (pcase token
+                            ("$" (unless (looking-at-p "[ \t\n]") "$"))
+                            ("$$" "$$")
+                            ("\\(" "\\)")
+                            ("\\[" "\\]")))))))))
+    (nreverse found)))
+
+(defun org-typora-math--scan ()
+  "Find formulas using the syntax of the current major mode."
+  (if (derived-mode-p 'markdown-mode)
+      (org-typora-math--scan-markdown)
+    (org-typora-math--scan-org)))
+
 (defun org-typora-math--collect ()
-  "Reconcile tracked formulas with Org's syntax tree.
+  "Reconcile tracked formulas with the current buffer contents.
 Reuse overlays at the same start position, preserving the last good image."
   (let ((old org-typora-math--items) items)
     (pcase-dolist (`(,begin ,source ,block) (org-typora-math--scan))
@@ -489,7 +605,7 @@ Reuse overlays at the same start position, preserving the last good image."
         (setf (org-typora-math--item-source item) source
               (org-typora-math--item-block item) block)
         (push item items)))
-    (dolist (item old) (delete-overlay (org-typora-math--item-overlay item)))
+    (mapc #'org-typora-math--delete-item old)
     (setq org-typora-math--items (nreverse items)
           org-typora-math--active (org-typora-math--at-point))))
 
@@ -511,7 +627,19 @@ Reuse overlays at the same start position, preserving the last good image."
           (plist-get (cdr (assq 'dvisvgm org-preview-latex-process-alist))
                      :latex-header))))
 
+(defconst org-typora-math--markdown-preamble
+  "\\documentclass{article}
+\\usepackage{amsmath,amssymb}
+\\pagestyle{empty}"
+  "LaTeX preamble for Markdown previews, independent of Org export settings.")
+
 (defun org-typora-math--preamble ()
+  "Return the snippet preamble for the current buffer."
+  (if (derived-mode-p 'markdown-mode)
+      org-typora-math--markdown-preamble
+    (org-typora-math--org-preamble)))
+
+(defun org-typora-math--org-preamble ()
   "Build the same snippet preamble as Org's LaTeX preview.
 Keep only the latest preamble and rebuild it when its inputs change.
 The contents of a `#+SETUPFILE' are not watched; run
@@ -649,7 +777,7 @@ With FORCE, ignore disk cache files of the current formulas."
 
 (defun org-typora-math--valid-job-p (generation item key)
   "Check that GENERATION, ITEM and KEY still describe current work."
-  (and org-typora-math-mode
+  (and (org-typora-math--enabled-p)
        (= generation org-typora-math--generation)
        (memq item org-typora-math--items)
        (equal key (org-typora-math--item-key item))))
@@ -738,7 +866,7 @@ the error and return nil without starting the next job, so that
   "Start the next queued formula, with at most one process per buffer.
 Process cached and synchronously failed jobs in a loop, not by recursion."
   (let (started)
-    (while (and (not started) org-typora-math-mode
+    (while (and (not started) (org-typora-math--enabled-p)
                 (not org-typora-math--process) org-typora-math--queue)
       (pcase-let ((`(,item ,key ,document) (pop org-typora-math--queue)))
         (if-let* ((cached (org-typora-math--cache-get key)))
@@ -766,11 +894,15 @@ Process cached and synchronously failed jobs in a loop, not by recursion."
 
 ;;;###autoload
 (defun org-typora-math-refresh ()
-  "Rebuild all previews, retrying failures and ignoring cached images.
+  "Rebuild previews in the current Org or Markdown buffer.
+Retry failures and ignore cached images.
 Also needed after changes the cache key does not see, such as the contents
 of a `#+SETUPFILE' or an `\\input' file."
   (interactive)
-  (unless org-typora-math-mode (user-error "Enable org-typora-math-mode first"))
+  (unless (org-typora-math--enabled-p)
+    (user-error "Enable %s first" (if (derived-mode-p 'markdown-mode)
+                                      'org-typora-math-md-mode
+                                    'org-typora-math-mode)))
   (org-typora-math--cancel-timer 'org-typora-math--timer)
   (org-typora-math--cancel-job)
   (clrhash org-typora-math--cache)
@@ -808,9 +940,9 @@ of a `#+SETUPFILE' or an `\\input' file."
   "Remove timers, processes, frames and overlays owned by this buffer."
   (org-typora-math--cancel-timer 'org-typora-math--timer)
   (org-typora-math--cancel-job)
-  (dolist (item org-typora-math--items)
-    (delete-overlay (org-typora-math--item-overlay item)))
+  (mapc #'org-typora-math--delete-item org-typora-math--items)
   (setq org-typora-math--items nil org-typora-math--active nil
+        org-typora-math--pending nil org-typora-math--last-point nil
         org-typora-math--cache nil org-typora-math--preamble nil)
   (when (frame-live-p org-typora-math--frame)
     (delete-frame org-typora-math--frame))
@@ -819,57 +951,80 @@ of a `#+SETUPFILE' or an `\\input' file."
     (when (buffer-live-p buffer) (kill-buffer buffer)))
   (setq org-typora-math--popup-buffer nil org-typora-math--log nil))
 
+(defconst org-typora-math--hooks
+  '((after-change-functions . org-typora-math--after-change)
+    (pre-command-hook . org-typora-math--pre-command)
+    (post-command-hook . org-typora-math--post-command)
+    (window-scroll-functions . org-typora-math--window-change)
+    (window-buffer-change-functions . org-typora-math--window-change)
+    (window-selection-change-functions . org-typora-math--window-change)
+    (window-size-change-functions . org-typora-math--window-change)
+    (kill-buffer-hook . org-typora-math--cleanup)
+    (change-major-mode-hook . org-typora-math--cleanup))
+  "Buffer-local hooks shared by both preview modes.")
+
+(defun org-typora-math--start ()
+  "Start the shared preview engine for the current buffer."
+  (unless (image-type-available-p 'svg)
+    (user-error "SVG image support is required"))
+  (dolist (program (list org-typora-math-latex-program
+                         org-typora-math-dvisvgm-program))
+    (unless (executable-find program)
+      (user-error "Cannot find %s" program)))
+  (setq org-typora-math--cache (make-hash-table :test #'equal))
+  (when org-typora-math-mode
+    (setq org-typora-math--restore-fragtog (bound-and-true-p org-fragtog-mode))
+    (when (and org-typora-math--restore-fragtog (fboundp 'org-fragtog-mode))
+      (org-fragtog-mode -1))
+    (save-restriction (widen) (org-clear-latex-preview)))
+  (pcase-dolist (`(,hook . ,function) org-typora-math--hooks)
+    (add-hook hook function nil t))
+  (org-typora-math--schedule))
+
+(defun org-typora-math--stop ()
+  "Stop previews in the current buffer and restore the previous Org state."
+  (pcase-dolist (`(,hook . ,function) org-typora-math--hooks)
+    (remove-hook hook function t))
+  (org-typora-math--cleanup)
+  (when (and org-typora-math--restore-fragtog (fboundp 'org-fragtog-mode))
+    (org-fragtog-mode 1))
+  (setq org-typora-math--restore-fragtog nil))
+
+(defun org-typora-math--toggle (mode parent)
+  "Apply minor MODE's new state in buffers derived from PARENT."
+  (cond
+   ((not (symbol-value mode))
+    ;; Disabling the other minor mode must not stop an active preview.
+    (unless (org-typora-math--enabled-p)
+      (org-typora-math--stop)))
+   ;; Skip internal buffers, including those created by Org export.
+   ((string-prefix-p " " (buffer-name)) (set mode nil))
+   ((not (derived-mode-p parent))
+    (set mode nil)
+    (user-error "%s requires %s" mode parent))
+   (t
+    (when org-typora-math--cache (org-typora-math--stop))
+    (condition-case err
+        (org-typora-math--start)
+      ((error quit)
+       (set mode nil)
+       (org-typora-math--stop)
+       (signal (car err) (cdr err)))))))
+
 ;;;###autoload
 (define-minor-mode org-typora-math-mode
-  "Preview Org math while editing, using debounced asynchronous LaTeX jobs."
+  "Preview LaTeX formulas in Org buffers while editing."
   :lighter " TMath"
-  (cond
-   ;; Org creates internal buffers named with a leading space, for example
-   ;; during export.  Never preview in those.
-   ((and org-typora-math-mode (string-prefix-p " " (buffer-name)))
-    (setq org-typora-math-mode nil))
-   (org-typora-math-mode
-      (progn
-        (when org-typora-math--cache
-          (org-typora-math-mode -1)
-          (setq org-typora-math-mode t))
-        (unless (and (derived-mode-p 'org-mode) (image-type-available-p 'svg))
-          (setq org-typora-math-mode nil)
-          (user-error "Org mode and SVG image support are required"))
-        (dolist (program (list org-typora-math-latex-program
-                               org-typora-math-dvisvgm-program))
-          (unless (executable-find program)
-            (setq org-typora-math-mode nil)
-            (user-error "Cannot find %s" program)))
-        (setq org-typora-math--cache (make-hash-table :test #'equal))
-        (setq org-typora-math--restore-fragtog (bound-and-true-p org-fragtog-mode))
-        (when (and org-typora-math--restore-fragtog (fboundp 'org-fragtog-mode))
-          (org-fragtog-mode -1))
-        (save-restriction (widen) (org-clear-latex-preview))
-        (add-hook 'after-change-functions #'org-typora-math--after-change nil t)
-        (add-hook 'pre-command-hook #'org-typora-math--pre-command nil t)
-        (add-hook 'post-command-hook #'org-typora-math--post-command nil t)
-        (add-hook 'window-scroll-functions #'org-typora-math--window-change nil t)
-        (add-hook 'window-buffer-change-functions #'org-typora-math--window-change nil t)
-        (add-hook 'window-selection-change-functions #'org-typora-math--window-change nil t)
-        (add-hook 'window-size-change-functions #'org-typora-math--window-change nil t)
-        (add-hook 'kill-buffer-hook #'org-typora-math--cleanup nil t)
-        (add-hook 'change-major-mode-hook #'org-typora-math--cleanup nil t)
-        (org-typora-math--schedule)))
-   (t
-    (remove-hook 'after-change-functions #'org-typora-math--after-change t)
-    (remove-hook 'pre-command-hook #'org-typora-math--pre-command t)
-    (remove-hook 'post-command-hook #'org-typora-math--post-command t)
-    (remove-hook 'window-scroll-functions #'org-typora-math--window-change t)
-    (remove-hook 'window-buffer-change-functions #'org-typora-math--window-change t)
-    (remove-hook 'window-selection-change-functions #'org-typora-math--window-change t)
-    (remove-hook 'window-size-change-functions #'org-typora-math--window-change t)
-    (remove-hook 'kill-buffer-hook #'org-typora-math--cleanup t)
-    (remove-hook 'change-major-mode-hook #'org-typora-math--cleanup t)
-    (org-typora-math--cleanup)
-    (when (and org-typora-math--restore-fragtog (fboundp 'org-fragtog-mode))
-      (org-fragtog-mode 1))
-    (setq org-typora-math--restore-fragtog nil))))
+  (org-typora-math--toggle 'org-typora-math-mode 'org-mode))
+
+;;;###autoload
+(define-minor-mode org-typora-math-md-mode
+  "Preview LaTeX formulas in Markdown buffers while editing.
+Use the same renderer and settings as `org-typora-math-mode', with
+Markdown delimiters and an independent LaTeX preamble."
+  :group 'org-typora-math
+  :lighter " TMath"
+  (org-typora-math--toggle 'org-typora-math-md-mode 'markdown-mode))
 
 (provide 'org-typora-math)
 ;;; org-typora-math.el ends here

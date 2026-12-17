@@ -1,6 +1,6 @@
 # org-typora-math
 
-Live LaTeX formula previews for Org mode, with an editing interface inspired by [Typora](https://typora.io).
+Live LaTeX formula previews for Org and Markdown, with an editing interface inspired by [Typora](https://typora.io).
 
 ![Live formula preview while editing an Org buffer](assets/demo.gif)
 
@@ -9,13 +9,14 @@ Live LaTeX formula previews for Org mode, with an editing interface inspired by 
 - **Live update:** when you stop typing, the formula compiles in the background and the preview updates.
 - **Outside a formula:** the image replaces the source on the screen.
 
-The Org text and the undo history do not change.
+The buffer text and the undo history do not change.
 
 ## Requirements
 
 - Emacs 29.1 or later, graphical, with SVG support
 - Org 9.6 or later
 - `latex` and `dvisvgm` on `PATH`
+- For Markdown, either the `markdown-mode` package or the built-in `markdown-ts-mode` in Emacs 31 with the `markdown` and `markdown-inline` grammars
 
 Tested with Emacs 31.1 and Org 9.8.7.
 
@@ -54,6 +55,7 @@ Add to `config.el`:
 ```elisp
 (use-package! org-typora-math
   :commands (org-typora-math-mode
+             org-typora-math-md-mode
              org-typora-math-refresh
              org-typora-math-clear-cache
              org-typora-math-show-log))
@@ -65,8 +67,21 @@ Run `doom sync`, then restart Emacs.
 
 ## Usage
 
-Run `M-x org-typora-math-mode` in an Org buffer.
-After `org-typora-math-idle-delay` seconds, the mode compiles all formulas one at a time, starting with the formula at point.
+In an Org buffer, run `M-x org-typora-math-mode`.
+In a Markdown buffer (`markdown-mode`, `gfm-mode`, or `markdown-ts-mode`), run `M-x org-typora-math-md-mode`.
+
+Both minor modes use the same renderer, cache, and preview settings.
+After `org-typora-math-idle-delay` seconds, the renderer compiles all formulas one at a time, starting with the formula at point.
+
+In Markdown, you can leave `markdown-enable-math` off.
+In the MyST example below, the preview replaces `$$...$$` and leaves the label `(integral)` visible.
+When you edit the formula, the preview appears below the line with the label.
+
+```markdown
+$$
+I = \iint f(x,y)\,dx\,dy.
+$$ (integral)
+```
 
 To enable the mode in all Org buffers:
 
@@ -87,10 +102,12 @@ While you edit:
 | Command | Description |
 | --- | --- |
 | `org-typora-math-mode` | Toggle previews in the current Org buffer. |
+| `org-typora-math-md-mode` | Toggle previews in the current Markdown buffer. |
 | `org-typora-math-refresh` | Ignore cached images, including the files on disk, and compile all formulas again, including failed ones. |
 | `org-typora-math-clear-cache` | Delete the disk cache directory after a confirmation that shows its size. |
 | `org-typora-math-show-log` | Show the compiler output for the current buffer. |
 
+Both modes share the refresh, cache, and log commands.
 Run `org-typora-math-refresh` after you change files that the cache key does not see, for example a `#+SETUPFILE`, an `\input` file, or a TeX package.
 
 ### Options
@@ -112,7 +129,9 @@ After you change the scale, move point into or out of a formula to redraw the pr
 
 ### Preamble
 
-The preamble is the same as for native Org previews:
+In Markdown, each preview uses the `article` class with `amsmath` and `amssymb`. Org headers and export settings have no effect.
+
+In Org, the mode builds the preamble from the same settings as native Org previews.
 
 - `org-format-latex-header`
 - the Org package lists for snippets
@@ -187,7 +206,9 @@ Change the look of the source of the formula that you edit:
 
 ## How it works
 
-- Org's syntax tree finds the formulas, so `$...$` in source blocks is not previewed.
+- In Markdown, `$...$` and `\(...\)` produce inline previews. `$$...$$` and `\[...\]` produce display previews.
+  Formulas can span multiple lines within a paragraph. The scanner skips code spans, code blocks, and HTML comments.
+- In Org, the syntax tree finds the formulas, so `$...$` in source blocks is not previewed.
   As in native Org previews, only `$...$`, `$$...$$`, `\(...\)`, `\[...\]`, and LaTeX environments are previewed. Commands such as `\ref{...}` are not.
 - Each buffer runs at most one `latex` or `dvisvgm` process at a time.
   Process sentinels run the two stages in sequence.
@@ -204,7 +225,7 @@ Change the look of the source of the formula that you edit:
 - Each formula is a separate document. Equation numbers start again at each formula, and references between formulas do not work.
 - Only DVI output is supported. You cannot use XeLaTeX or LuaLaTeX with PDF output.
 - Compilation runs in a temporary directory. Use absolute paths for files that the preamble loads, for example with `\input`.
-- Compilation is asynchronous, but the buffer scan after each pause is not. The first scan of a long document with many formulas can be slow, because Org builds its element cache. Later scans are faster.
+- Compilation is asynchronous, but the buffer scan after each pause is not. The first scan of a long document with many formulas can be slow, especially while Org builds its element cache. Later scans are faster.
 - A buffer that no window shows does not compile. It starts when you first show it, so a background buffer may need a short time to show its previews.
 - The preamble is cached, and the contents of a `#+SETUPFILE` are not watched. After you edit a setup file, run `org-typora-math-refresh`.
 - The cache directory has no size limit and keeps each good SVG version while you edit. Use `org-typora-math-clear-cache` to delete it. Changes in `#+SETUPFILE` or `\input` files are not in the cache key, so run `org-typora-math-refresh` after them.
@@ -216,7 +237,7 @@ Change the look of the source of the formula that you edit:
 
 ### Compatibility
 
-- When the mode starts, it clears native formula previews and turns off `org-fragtog-mode` in the buffer.
+- In Org, when the mode starts, it clears native formula previews and turns off `org-fragtog-mode` in the buffer.
   When the mode stops, it turns `org-fragtog-mode` on again only if it was on before.
 - If a later hook or command turns `org-fragtog-mode` on again, change the hook order so that the two modes do not run together.
 - `C-c C-x C-l` still runs the native `org-latex-preview`, which can put a second preview on top of this one.
@@ -228,6 +249,9 @@ Change the look of the source of the formula that you edit:
 make test      # ERT tests, with real latex and dvisvgm compilation
 make compile   # byte-compile; warnings are errors
 ```
+
+The `markdown-mode` and `gfm-mode` tests run when `markdown-mode` is on the test load path. You can use `make test EMACS="emacs -L /path/to/markdown-mode"` to include them.
+The `markdown-ts-mode` test runs when Emacs 31 or later can load both grammars.
 
 The tests check compilation, `#+LATEX_HEADER:` macros, cache reuse, the edit timer, rejection of old results, failure handling, unchanged text and undo history, and cleanup of processes and temporary directories.
 The tests do not draw the GUI. To check the layout, load `demo.el` in a graphical Emacs.

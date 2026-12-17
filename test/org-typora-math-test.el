@@ -19,13 +19,18 @@
     (lambda (&rest args)
       (when org-typora-math-test--real-paint (apply original args)))))
 
+(defvar org-typora-math-test--major-mode #'org-mode)
+
 (defmacro org-typora-math-test--buffer (text &rest body)
-  "Evaluate BODY in an Org buffer containing TEXT, without GUI painting."
+  "Evaluate BODY in a test buffer containing TEXT, without GUI painting."
   (declare (indent 1))
-  `(let ((buffer (generate-new-buffer "org-typora-math-test")))
+  `(let ((buffer (generate-new-buffer "org-typora-math-test"))
+         (preview-mode (if (eq org-typora-math-test--major-mode 'org-mode)
+                           #'org-typora-math-mode
+                         #'org-typora-math-md-mode)))
      (unwind-protect
          (with-current-buffer buffer
-           (org-mode)
+           (funcall org-typora-math-test--major-mode)
            (insert ,text)
            (goto-char (point-min))
            (cl-letf (((symbol-function 'org-typora-math--paint)
@@ -35,10 +40,10 @@
                      ((symbol-function 'org-typora-math--update-popup)
                       (org-typora-math-test--stub 'org-typora-math--update-popup)))
              (unwind-protect
-                 (progn (org-typora-math-mode 1)
+                 (progn (funcall preview-mode 1)
                         (org-typora-math--cancel-timer 'org-typora-math--timer)
                         ,@body)
-               (org-typora-math-mode -1))))
+               (funcall preview-mode -1))))
        (kill-buffer buffer))))
 
 (defun org-typora-math-test--wait ()
@@ -60,6 +65,114 @@
       (let ((ov (org-typora-math--item-overlay item)))
         (should (equal (org-typora-math--item-source item)
                        (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))))))
+
+(ert-deftest org-typora-math-modes-are-independent ()
+  (skip-unless (require 'markdown-mode nil t))
+  (dolist (org-typora-math-test--major-mode '(org-mode markdown-mode gfm-mode))
+    (org-typora-math-test--buffer "$x$"
+      (let* ((org (derived-mode-p 'org-mode))
+             (other (if org #'org-typora-math-md-mode #'org-typora-math-mode))
+             (cache org-typora-math--cache))
+        (should (if org org-typora-math-mode org-typora-math-md-mode))
+        (should-not (symbol-value other))
+        (should-error (funcall other 1) :type 'user-error)
+        (should-not (symbol-value other))
+        (funcall other -1)
+        (should (eq cache org-typora-math--cache))
+        (should (org-typora-math--enabled-p))
+        (goto-char 3)
+        (insert "+1")
+        (should (timerp org-typora-math--timer))))))
+
+(ert-deftest org-typora-math-markdown-toggle-cleans-up ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((org-typora-math-test--major-mode 'markdown-mode))
+    (org-typora-math-test--buffer "$x$"
+      (org-typora-math-refresh)
+      (let ((process org-typora-math--process)
+            (ov (org-typora-math--item-overlay (car org-typora-math--items))))
+        (should (processp process))
+        (org-typora-math-md-mode -1)
+        (should-not (org-typora-math--enabled-p))
+        (should-not (process-live-p process))
+        (should-not (overlay-buffer ov))
+        (should-not org-typora-math--timer)
+        (should-not (memq #'org-typora-math--after-change after-change-functions))
+        (should-error (org-typora-math-refresh) :type 'user-error)
+        (let ((org-typora-math-latex-program "/nonexistent/latex"))
+          (should-error (org-typora-math-md-mode 1) :type 'user-error))
+        (should-not (org-typora-math--enabled-p))
+        (org-typora-math-md-mode 1)
+        (should org-typora-math-md-mode)
+        (should-not org-typora-math-mode)
+        (should (timerp org-typora-math--timer))))))
+
+(ert-deftest org-typora-math-markdown-delimiters ()
+  (skip-unless (require 'markdown-mode nil t))
+  (dolist (org-typora-math-test--major-mode '(markdown-mode gfm-mode))
+    (org-typora-math-test--buffer
+        (concat "Inline $x$ and \\(y\\). Also $a +\nb$.\n\n"
+                "$$z$$ (short)\n\n\\[p\\]\n\n"
+                "$$\n\\begin{aligned}\na&=b\\\\[2pt]\n&=\\text{$c$}\n\\end{aligned}\n$$ (eq)\n")
+      (org-typora-math--collect)
+      (should (equal (mapcar #'org-typora-math--item-source org-typora-math--items)
+                     '("$x$" "\\(y\\)" "$a +\nb$" "$$z$$" "\\[p\\]"
+                       "$$\n\\begin{aligned}\na&=b\\\\[2pt]\n&=\\text{$c$}\n\\end{aligned}\n$$")))
+      (should (equal (mapcar #'org-typora-math--item-block org-typora-math--items)
+                     '(nil nil nil t t t))))))
+
+(ert-deftest org-typora-math-markdown-skips-literals ()
+  (skip-unless (require 'markdown-mode nil t))
+  (dolist (org-typora-math-test--major-mode '(markdown-mode gfm-mode))
+    (org-typora-math-test--buffer
+        (concat "Use `$code$` or ``$$more$$``. <!-- $comment$ -->\n\n"
+                "```tex\n$$\nignored\n$$\n```\n\n~~~\n$x$\n~~~\n\n    $indented$\n\n"
+                "Prices $5 and $10, \\$20 and \\$30. Math $\\$x$.\n\n"
+                "$$unfinished\n\n$real$\n")
+      (should (equal (mapcar #'cadr (org-typora-math--scan))
+                     '("$\\$x$" "$real$")))
+      ;; Recheck syntax after an edit that turns math into code.
+      (goto-char (point-max))
+      (forward-line -1)
+      (insert "    ")
+      (should (equal (mapcar #'cadr (org-typora-math--scan)) '("$\\$x$"))))))
+
+(ert-deftest org-typora-math-markdown-ts ()
+  (skip-unless (and (>= emacs-major-version 31)
+                    (require 'treesit nil t)
+                    (treesit-ready-p '(markdown markdown-inline) t)
+                    (require 'markdown-ts-mode nil t)))
+  (let ((org-typora-math-test--major-mode 'markdown-ts-mode))
+    (org-typora-math-test--buffer
+        (concat "Inline $x$ and `$code$`. <!-- $comment$ -->\n\n"
+                "```tex\n$$ignored$$\n```\n\n    $code$\n\n$$\ny\n$$ (label)\n")
+      (should (equal (mapcar #'cadr (org-typora-math--scan))
+                     '("$x$" "$$\ny\n$$")))
+      (goto-char (point-min))
+      (insert "    ")
+      (should (equal (mapcar #'cadr (org-typora-math--scan)) '("$$\ny\n$$"))))))
+
+(ert-deftest org-typora-math-markdown-compile ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((org-typora-math-test--major-mode 'markdown-mode)
+        (org-format-latex-header "\\invalidOrgHeader")
+        (org-preview-latex-process-alist '((dvisvgm :latex-header "\\invalidHeader"))))
+    (org-typora-math-test--buffer
+        "#+LATEX_HEADER: \\invalidCommand\n\n$$\n\\iint f^*(x)\\,g(y)\\,dx\\,dy\n$$ (integral)\n"
+      (buffer-enable-undo)
+      (undo-boundary)
+      (set-buffer-modified-p nil)
+      (let ((text (buffer-string)) (undo buffer-undo-list))
+        (org-typora-math-refresh)
+        (org-typora-math-test--wait)
+        (should (= 1 (length org-typora-math--items)))
+        (let ((item (car org-typora-math--items)))
+          (should (equal "$$\n\\iint f^*(x)\\,g(y)\\,dx\\,dy\n$$"
+                         (org-typora-math--item-source item)))
+          (should (string-match-p "<svg" (org-typora-math--item-svg item))))
+        (should (equal text (buffer-string)))
+        (should-not (buffer-modified-p))
+        (should (equal undo buffer-undo-list))))))
 
 (ert-deftest org-typora-math-skips-affiliated-keywords ()
   (org-typora-math-test--buffer
@@ -321,6 +434,28 @@ Every item gets a fake SVG, and `image-size' works without a display."
                (org-typora-math--paint)
                ,@body)
            (set-window-buffer (selected-window) previous))))))
+
+(ert-deftest org-typora-math-markdown-keeps-myst-label-visible ()
+  (skip-unless (require 'markdown-mode nil t))
+  (let ((org-typora-math-test--major-mode 'markdown-mode))
+    (org-typora-math-test--painting "$$\nx\n$$ (eq-name)\nText\n"
+      (let* ((ov (org-typora-math--item-overlay org-typora-math--active))
+             (label (overlay-get ov 'org-typora-math-label)))
+        (should (equal " (eq-name)" (buffer-substring-no-properties
+                                     (overlay-end ov) (overlay-end label))))
+        (should (overlay-get label 'after-string))
+        (should-not (overlay-get ov 'after-string))
+        (goto-char (overlay-end ov))
+        (org-typora-math--post-command)
+        (should (overlay-get ov 'display))
+        (should-not (overlay-buffer label))
+        (goto-char (point-min))
+        (org-typora-math--post-command)
+        (setq label (overlay-get ov 'org-typora-math-label))
+        (should (overlay-get label 'after-string))
+        (erase-buffer)
+        (org-typora-math--collect)
+        (should-not (overlay-buffer label))))))
 
 (defmacro org-typora-math-test--count-overlay-puts (&rest body)
   "Run BODY and return the list of overlays passed to `overlay-put'."
